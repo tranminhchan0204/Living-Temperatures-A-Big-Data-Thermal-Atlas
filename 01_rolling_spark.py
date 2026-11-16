@@ -1,4 +1,4 @@
-"""Spark benchmark matching the Hadoop input; keeps benchmark outputs separate."""
+#spark benchmark matching the Hadoop input; keeps benchmark outputs separate
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'mapreduce'))
