@@ -1,1 +1,366 @@
+# -*- coding: utf-8 -*-
+"""living_temps_bigquery_scd2(1).ipynb
+
+
+# Living Temperatures: BigQuery warehouse with SCD Type 2 (Reeti)
+
+Loads the atlas outputs from `gs://living-temps-226-data/us/` into a small BigQuery star schema and keeps every atlas rerun as a dated version.
+
+| Table | Role | Source |
+|---|---|---|
+| `atlas_stage` | staging, replaced on every load | `us/atlas/` |
+| `dim_species_range` | **SCD Type 2 dimension**, one row per species + match distance + version | built from `atlas_stage` |
+| `dim_gauge` | dimension, one row per gauge | `us/gauges.parquet` |
+| `fact_matched` | fact, one row per thinned sighting matched to a gauge | `us/matched_2km/` |
+| `gauge_thresholds` | per-gauge alert limit (shared with the stream) | `us/gauge_thresholds/` |
+
+## 0. Config and connection
+"""
+
+PROJECT  = "living-temps-226"        # project ID, same as PROJECT in aggregation_us.ipynb
+DATASET  = "living_temps"
+LOCATION = "us-west1"                # must equal the bucket's region or the load fails
+BUCKET   = "living-temps-226-data"
+PREFIX   = "us"
+
+RUN_ID   = None                      # None = automatic: named after the time the atlas files were written.
+                                     # Set a string here only if you want to name a run yourself.
+
+# table name -> folder or file under gs://BUCKET/PREFIX/
+SOURCES = {
+    "atlas_stage":      "atlas/",
+    "fact_matched":     "matched_2km/",
+    "dim_gauge":        "gauges.parquet",
+    "gauge_thresholds": "gauge_thresholds/",
+}
+
+# Atlas columns (checked against step 6.1 of aggregation_us.ipynb).
+# Left = column in dim_species_range, right = column in the atlas Parquet.
+# The atlas `version` column is only a distance label ("match_km=2"), so it is not loaded into the dimension.
+KEY     = {"species": "species", "match_km": "match_km"}          # business key
+TRACKED = {"grp": "group",                                        # `group` is reserved in BigQuery
+           "n_records": "n_records", "n_gauges": "n_gauges", "n_states": "n_states",
+           "p05": "p05", "p50": "p50", "p95": "p95",
+           "atlas_level": "atlas_level"}                          # a change in any of these = new version
+
+# Columns of matched_2km used by the analysis queries (checked against step 5.4)
+FACT = {"site": "site_id", "species": "species", "date": "event_date", "temp": "temp_c"}
+FACT_MATCH_KM = 2.0                  # fact_matched comes from matched_2km
+
+DEMO_SPECIES = "Salvelinus fontinalis"   # brook trout, used to show the version history
+
+from google.colab import auth
+auth.authenticate_user()             # same Google login as aggregation_us.ipynb
+
+import datetime as dt
+import pandas as pd
+from google.cloud import bigquery, storage
+
+bq  = bigquery.Client(project=PROJECT, location=LOCATION)
+gcs = storage.Client(project=PROJECT)
+
+def T(name):
+    """Fully qualified, back-quoted table name."""
+    return f"`{PROJECT}.{DATASET}.{name}`"
+
+def _params(kw):
+    out = []
+    for k, v in kw.items():
+        typ = ("TIMESTAMP" if isinstance(v, dt.datetime) else "FLOAT64" if isinstance(v, float)
+               else "INT64" if isinstance(v, int) else "STRING")
+        out.append(bigquery.ScalarQueryParameter(k, typ, v))
+    return out
+
+def run(sql, **params):
+    """Run SQL (one statement or a script) and wait for it."""
+    job = bq.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=_params(params)))
+    job.result()
+    return job
+
+def q(sql, **params):
+    """Run a SELECT and return a DataFrame."""
+    return run(sql, **params).to_dataframe()
+
+"""## 1. Create the dataset in the bucket's region
+
+The bucket is in `us-west1`, so the dataset is created there too. Same as `bq --location=us-west1 mk --dataset living-temps-226.living_temps`, but safe to rerun.
+"""
+
+ds = bigquery.Dataset(f"{PROJECT}.{DATASET}")
+ds.location = LOCATION
+ds.description = "Living Temperatures: thermal atlas star schema with SCD Type 2 species ranges"
+ds = bq.create_dataset(ds, exists_ok=True)
+assert ds.location.lower() == LOCATION, f"dataset is in {ds.location}, bucket is in {LOCATION}: delete and recreate it"
+print("dataset", ds.full_dataset_id, "in", ds.location)
+
+"""## 2. Load the Parquet folders as staging, fact and dimension tables
+
+Each load replaces the table (`WRITE_TRUNCATE`), so reruns never duplicate rows. The loader lists the real `.parquet` files itself, which skips Spark's `_SUCCESS` marker and also handles folders that Spark wrote with `partitionBy` (`col=value/` sub-folders).
+"""
+
+def load_parquet(table, path):
+    prefix = f"{PREFIX}/{path}"
+    found  = [b for b in gcs.list_blobs(BUCKET, prefix=prefix) if b.name.endswith(".parquet")]
+    assert found, f"no .parquet files under gs://{BUCKET}/{prefix}"
+    blobs  = [b.name for b in found]
+    written[table] = max(b.updated for b in found)          # when Spark last wrote this folder
+    cfg = bigquery.LoadJobConfig(source_format=bigquery.SourceFormat.PARQUET,
+                                 write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE)
+    if any("=" in part for b in blobs for part in b[len(prefix):].split("/")[:-1]):
+        hive = bigquery.HivePartitioningOptions()          # Spark partitionBy folders
+        hive.mode = "AUTO"
+        hive.source_uri_prefix = f"gs://{BUCKET}/{prefix.rstrip('/')}"
+        cfg.hive_partitioning = hive
+    bq.load_table_from_uri([f"gs://{BUCKET}/{b}" for b in blobs],
+                           f"{PROJECT}.{DATASET}.{table}", job_config=cfg).result()
+    t = bq.get_table(f"{PROJECT}.{DATASET}.{table}")
+    print(f"{table:18s} {t.num_rows:>7,} rows from {len(blobs)} file(s)"
+          + ("  [hive-partitioned]" if cfg.hive_partitioning else ""))
+    return t
+
+written = {}
+tables = {name: load_parquet(name, path) for name, path in SOURCES.items()}
+
+# Name the run after the atlas itself, so a rerun of the atlas gets a new run_id with no manual edit.
+if RUN_ID is None:
+    RUN_ID = f"atlas_{written['atlas_stage']:%Y%m%d_%H%M%S}"
+print(f"\natlas files written {written['atlas_stage']:%Y-%m-%d %H:%M:%S} UTC  ->  run_id = {RUN_ID}")
+# Guide (Nov 12): atlas 245 + 298 + 349 = 892 rows, matched_2km 6,405, gauges 2,933, thresholds 814
+
+# Schema check: stop here with a clear message if a column name in the config cell is wrong.
+for name, t in tables.items():
+    print(f"\n{name}")
+    for f in t.schema:
+        print(f"   {f.name:28s} {f.field_type}")
+
+def need(table, cols, what):
+    have = {f.name for f in tables[table].schema}
+    missing = [c for c in cols if c not in have]
+    assert not missing, (f"{table} has no column(s) {missing}. Fix {what} in the config cell. "
+                         f"Columns available: {sorted(have)}")
+
+need("atlas_stage",  list(KEY.values()) + list(TRACKED.values()), "KEY / TRACKED")
+need("fact_matched", list(FACT.values()), "FACT")
+need("dim_gauge",    ["site_id", "state"], "the dim_gauge columns used in step 6")
+
+n_stage = tables["atlas_stage"].num_rows
+assert n_stage > 0, "atlas_stage is empty"
+dup = q(f"""SELECT COUNT(*) AS n FROM (
+              SELECT 1 FROM {T('atlas_stage')}
+              GROUP BY {', '.join('`'+c+'`' for c in KEY.values())} HAVING COUNT(*) > 1)""").n[0]
+assert dup == 0, f"{dup} species + distance keys appear more than once in atlas_stage"
+print("\nconfig matches the loaded tables; atlas key is unique")
+
+"""## 3. Create the SCD Type 2 table (once)
+
+Business key: `species` + `match_km`. Every version of a species range is one row with `valid_from`, `valid_to`, `is_current` and the `run_id` that created it. Open rows end at `9999-12-31`.
+"""
+
+def dim_ddl(dim, replace=False):
+    head = "CREATE OR REPLACE TABLE" if replace else "CREATE TABLE IF NOT EXISTS"
+    return f"""{head} {dim} (
+  species STRING NOT NULL, grp STRING, match_km FLOAT64 NOT NULL,
+  n_records INT64, n_gauges INT64, n_states INT64,
+  p05 FLOAT64, p50 FLOAT64, p95 FLOAT64, atlas_level STRING,
+  valid_from TIMESTAMP NOT NULL, valid_to TIMESTAMP NOT NULL,
+  is_current BOOL NOT NULL, run_id STRING)"""
+
+run(dim_ddl(T("dim_species_range")))
+print("dim_species_range ready:", bq.get_table(f"{PROJECT}.{DATASET}.dim_species_range").num_rows, "rows")
+
+"""## 4. Apply an atlas run
+
+Three statements in one transaction, all stamped with the same run time:
+
+1. **Close changed rows**: a current row whose tracked values differ from the stage gets `valid_to = run time`, `is_current = FALSE`.
+2. **Close removed rows**: a current row whose species + distance is no longer in the atlas is closed too.
+3. **Insert**: every stage row with no current row (new species, and the ones just closed in 1) becomes the new current version.
+
+Unchanged rows are not touched, so running this twice on the same atlas does nothing.
+
+Differences from the guide's draft SQL: `IS DISTINCT FROM` instead of `!=` (so a NULL on either side still counts as a change), all tracked columns are compared (the draft skipped `n_gauges`, `n_states`, `grp`), removed species are closed, and one timestamp is used for the whole run so `valid_to` of the old version equals `valid_from` of the new one.
+"""
+
+def scd2_sql(stage, dim, key=None, tracked=None):
+    """Build the SCD Type 2 SQL for one stage table and one dimension table."""
+    key, tracked = key or KEY, tracked or TRACKED
+    on      = " AND ".join(f"s.`{src}` = d.`{dst}`" for dst, src in key.items())
+    changed = " OR ".join(f"s.`{src}` IS DISTINCT FROM d.`{dst}`" for dst, src in tracked.items())
+    cols    = {**key, **tracked}
+    first_d = next(iter(key))                       # any key column, to test "no match"
+    first_s = key[first_d]
+
+    plan = f"""
+SELECT COUNT(CASE WHEN d.`{first_d}` IS NULL THEN 1 END)                        AS new_rows,
+       COUNT(CASE WHEN s.`{first_s}` IS NOT NULL AND d.`{first_d}` IS NOT NULL
+                   AND ({changed}) THEN 1 END)                                   AS changed_rows,
+       COUNT(CASE WHEN s.`{first_s}` IS NOT NULL AND d.`{first_d}` IS NOT NULL
+                   AND NOT ({changed}) THEN 1 END)                               AS unchanged_rows,
+       COUNT(CASE WHEN s.`{first_s}` IS NULL THEN 1 END)                        AS removed_rows
+FROM {stage} s
+FULL OUTER JOIN (SELECT * FROM {dim} WHERE is_current) d ON {on}"""
+
+    close_changed = f"""
+UPDATE {dim} d
+SET valid_to = @run_ts, is_current = FALSE
+WHERE d.is_current AND EXISTS (
+  SELECT 1 FROM {stage} s
+  WHERE {on}
+    AND ({changed}))"""
+
+    close_removed = f"""
+UPDATE {dim} d
+SET valid_to = @run_ts, is_current = FALSE
+WHERE d.is_current AND NOT EXISTS (
+  SELECT 1 FROM {stage} s WHERE {on})"""
+
+    insert_new = f"""
+INSERT INTO {dim} ({', '.join(cols)}, valid_from, valid_to, is_current, run_id)
+SELECT {', '.join(f's.`{src}`' for src in cols.values())},
+       @run_ts, TIMESTAMP '9999-12-31 00:00:00+00', TRUE, @run_id
+FROM {stage} s
+LEFT JOIN {dim} d
+  ON {on} AND d.is_current
+WHERE d.`{first_d}` IS NULL"""
+
+    return {"plan": plan, "close_changed": close_changed,
+            "close_removed": close_removed, "insert_new": insert_new}
+
+
+def apply_scd2(stage, dim, run_id):
+    """Apply one atlas run to the dimension. Returns the counts of what it did."""
+    sql  = scd2_sql(stage, dim)
+    plan = q(sql["plan"]).iloc[0].to_dict()
+    assert plan["new_rows"] + plan["changed_rows"] + plan["unchanged_rows"] > 0, f"{stage} is empty: nothing applied"
+    script = ("BEGIN TRANSACTION;\n" + ";\n".join(sql[k] for k in ("close_changed", "close_removed", "insert_new"))
+              + ";\nCOMMIT TRANSACTION;")
+    run(script, run_ts=dt.datetime.now(dt.timezone.utc), run_id=run_id)
+    print(f"{run_id}: {plan['new_rows']} new, {plan['changed_rows']} changed, "
+          f"{plan['removed_rows']} removed, {plan['unchanged_rows']} unchanged")
+    return plan
+
+print(scd2_sql(T("atlas_stage"), T("dim_species_range"))["close_changed"])   # the SQL, for the report
+
+plan = apply_scd2(T("atlas_stage"), T("dim_species_range"), RUN_ID)
+
+q(f"""SELECT run_id, MIN(valid_from) AS applied_at, COUNT(*) AS versions_written,
+             COUNTIF(is_current) AS still_current
+      FROM {T('dim_species_range')} GROUP BY run_id ORDER BY applied_at""")
+
+# Integrity checks: each must hold after every run.
+checks = q(f"""
+SELECT
+  (SELECT COUNT(*) FROM (SELECT 1 FROM {T('dim_species_range')} WHERE is_current
+                         GROUP BY species, match_km HAVING COUNT(*) > 1))            AS keys_with_2_current_rows,
+  (SELECT COUNT(*) FROM {T('dim_species_range')} a JOIN {T('dim_species_range')} b
+     ON a.species = b.species AND a.match_km = b.match_km
+    AND a.valid_from < b.valid_from AND b.valid_from < a.valid_to)                   AS overlapping_versions,
+  (SELECT COUNT(*) FROM {T('dim_species_range')}
+    WHERE is_current != (valid_to = TIMESTAMP '9999-12-31 00:00:00+00'))             AS flag_date_mismatch,
+  (SELECT COUNT(*) FROM {T('dim_species_range')} WHERE is_current)
+    - (SELECT COUNT(*) FROM {T('atlas_stage')})                                      AS current_minus_stage_rows""")
+display(checks)
+assert (checks.iloc[0] == 0).all(), "SCD2 integrity check failed"
+print("all four checks are 0: one current row per key, no overlaps, flags agree, current rows = atlas rows")
+
+"""## 5. Show a version change
+
+**5a. Real history.** After version 1 there is one row per distance. After Minh or Ana reruns the atlas, run the notebook again and this query shows the old row closed and the new one current (if this species changed).
+"""
+
+q(f"""SELECT species, match_km, n_records, p95, atlas_level, valid_from, valid_to, is_current, run_id
+      FROM {T('dim_species_range')}
+      WHERE species = @sp ORDER BY match_km, valid_from""", sp=DEMO_SPECIES)
+
+"""**5b. Simulated rerun (demo tables only).** Until a real rerun exists, this cell proves the logic on copies: `dim_species_range_demo` and `atlas_stage_demo`. It applies the real atlas as `demo_run_1`, then a doctored atlas as `demo_run_2` in which the demo species' P95 is raised by 0.4 °C and one other species is deleted. The real `dim_species_range` is not touched. **The 0.4 °C change is made up for the demo; do not report it as a result.**"""
+
+stage_demo, dim_demo = T("atlas_stage_demo"), T("dim_species_range_demo")
+p95 = TRACKED["p95"]
+
+assert q(f"SELECT COUNT(*) AS n FROM {T('atlas_stage')} WHERE `{KEY['species']}` = @sp", sp=DEMO_SPECIES).n[0] > 0, \
+    f"{DEMO_SPECIES} is not in the atlas: pick another DEMO_SPECIES"
+removed = q(f"""SELECT `{KEY['species']}` AS sp FROM {T('atlas_stage')}
+                WHERE `{KEY['species']}` != @sp ORDER BY 1 DESC LIMIT 1""", sp=DEMO_SPECIES).sp[0]
+
+run(dim_ddl(dim_demo, replace=True))
+apply_scd2(T("atlas_stage"), dim_demo, "demo_run_1")
+
+run(f"""CREATE OR REPLACE TABLE {stage_demo} AS
+        SELECT * REPLACE (IF(`{KEY['species']}` = @sp, `{p95}` + 0.4, `{p95}`) AS `{p95}`)
+        FROM {T('atlas_stage')} WHERE `{KEY['species']}` != @removed""", sp=DEMO_SPECIES, removed=removed)
+apply_scd2(stage_demo, dim_demo, "demo_run_2")
+
+print(f"\nchanged: {DEMO_SPECIES}   removed: {removed}")
+q(f"""SELECT species, match_km, p95, valid_from, valid_to, is_current, run_id
+      FROM {dim_demo} WHERE species IN (@sp, @removed)
+      ORDER BY species, match_km, valid_from""", sp=DEMO_SPECIES, removed=removed)
+
+"""**5c. "What changed between runs?"** Pairs each closed version with the version that replaced it. Empty until a second real run; point it at `dim_species_range_demo` to see it filled."""
+
+CHANGES_SQL = """
+SELECT o.species, o.match_km,
+       o.p95 AS p95_old, n.p95 AS p95_new, ROUND(n.p95 - o.p95, 2) AS p95_change_c,
+       o.n_records AS n_old, n.n_records AS n_new,
+       o.atlas_level AS level_old, n.atlas_level AS level_new,
+       o.run_id AS run_old, n.run_id AS run_new
+FROM {dim} o JOIN {dim} n
+  ON n.species = o.species AND n.match_km = o.match_km AND n.valid_from = o.valid_to
+ORDER BY ABS(n.p95 - o.p95) DESC"""
+
+display(q(CHANGES_SQL.format(dim=T("dim_species_range"))))
+display(q(CHANGES_SQL.format(dim=dim_demo)))           # demo copy
+
+# Time travel: the atlas exactly as it stood at any moment (here: now).
+q(f"""SELECT atlas_level, grp, COUNT(*) AS species, ROUND(AVG(p95), 2) AS mean_p95_c
+      FROM {T('dim_species_range')}
+      WHERE match_km = @km AND valid_from <= @as_of AND @as_of < valid_to
+      GROUP BY atlas_level, grp ORDER BY atlas_level, grp""",
+  km=FACT_MATCH_KM, as_of=dt.datetime.now(dt.timezone.utc))
+
+"""## 6. Analysis queries on the star schema
+
+`fact_matched` joins to `dim_gauge` on `site_id` and to the current `dim_species_range` row on species (at the 2 km distance the fact was built with).
+"""
+
+f = FACT
+# 6a. Matched records and mean water temperature by state and month (fact x dim_gauge)
+by_state_month = q(f"""
+SELECT g.state,
+       EXTRACT(MONTH FROM CAST(m.`{f['date']}` AS DATE)) AS month,
+       COUNT(*)                                AS matched_records,
+       COUNT(DISTINCT m.`{f['species']}`)      AS species,
+       ROUND(AVG(m.`{f['temp']}`), 2)          AS mean_water_temp_c
+FROM {T('fact_matched')} m
+JOIN {T('dim_gauge')} g ON g.site_id = m.`{f['site']}`
+GROUP BY g.state, month
+ORDER BY g.state, month""")
+by_state_month.head(24)
+
+# 6b. Full star: fact x dim_gauge x current species range.
+#     Per state and group: how many records sit above the species' own P95 (the warm edge)?
+warm_edge = q(f"""
+SELECT g.state, r.grp,
+       COUNT(*)                                             AS matched_records,
+       COUNT(DISTINCT r.species)                            AS species,
+       ROUND(AVG(m.`{f['temp']}`), 2)                       AS mean_water_temp_c,
+       COUNTIF(m.`{f['temp']}` > r.p95)                     AS records_above_p95,
+       ROUND(100 * COUNTIF(m.`{f['temp']}` > r.p95) / COUNT(*), 1) AS pct_above_p95
+FROM {T('fact_matched')} m
+JOIN {T('dim_gauge')} g ON g.site_id = m.`{f['site']}`
+JOIN {T('dim_species_range')} r
+  ON r.species = m.`{f['species']}` AND r.match_km = @km AND r.is_current
+WHERE r.atlas_level IN ('strict', 'preliminary')
+GROUP BY g.state, r.grp
+HAVING COUNT(*) >= 30
+ORDER BY pct_above_p95 DESC""", km=FACT_MATCH_KM)
+warm_edge.head(15)
+
+# 6c. A view the map, the stream or the report can read without knowing about versions.
+run(f"""CREATE OR REPLACE VIEW {T('v_species_range_current')} AS
+        SELECT * EXCEPT (valid_from, valid_to, is_current)
+        FROM {T('dim_species_range')} WHERE is_current""")
+
+q(f"""SELECT match_km, atlas_level, COUNT(*) AS species
+      FROM {T('v_species_range_current')} GROUP BY 1, 2 ORDER BY 1, 2""")
+# Guide: at 2 km, 52 strict and 67 preliminary; 245 / 298 / 349 species in total at 0.5 / 1 / 2 km
 
