@@ -2,7 +2,9 @@ import json, time, pandas as pd
 from kafka import KafkaProducer
 
 SRC = "gs://living-temps-226-data/us/temp_rolling/year=2024/"
-df = pd.read_parquet(SRC, columns=["site_id", "date", "t7_mean_c", "n_days_7"])
+COLS = ["site_id", "date", "t7_mean_c", "n_days_7", "t30_mean_c", "n_days_30"]   # plants need the 30-day mean
+df = pd.read_parquet(SRC, columns=COLS)
+df = df.astype(object).where(df.notna(), None)          # NaN is not valid JSON: send null instead
 df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
 df = df[(df.date >= "2024-06-01") & (df.date <= "2024-09-30")].sort_values("date")
 print(len(df), "readings over", df.date.nunique(), "days", flush=True)
