@@ -1,15 +1,15 @@
-"""Fetch real daily water temperatures from USGS, compute 7- and 30-day means, send to Kafka."""
+#Fetch real daily water temperatures from USGS, compute 7- and 30-day means, send to Kafka.
 import json, os, requests, datetime as dt, pandas as pd
 END = dt.date.today(); START = END - dt.timedelta(days=40)
 from kafka import KafkaProducer
 
-API   = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/daily/items"
-KEY   = open(os.path.expanduser("~/.usgs_key")).read().strip()
-TOPIC = "gauge-readings-live"
-BOXES = {"CONUS": "-125,24,-66,50", "Alaska": "-170,51,-129,72",
+API = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/daily/items"
+KEY= open(os.path.expanduser("~/.usgs_key")).read().strip()
+TOPIC= "gauge-readings-live"
+BOXES= {"CONUS": "-125,24,-66,50", "Alaska": "-170,51,-129,72",
          "Hawaii": "-161,18,-154,23", "Puerto Rico": "-68,17,-65,19"}
 
-sites = set(pd.read_parquet("gs://living-temps-226-data/us/gauge_thresholds", columns=["site_id"]).site_id)
+sites=set(pd.read_parquet("gs://living-temps-226-data/us/gauge_thresholds", columns=["site_id"]).site_id)
 print(len(sites), "gauges have thresholds", flush=True)
 
 def fetch(bbox):
@@ -25,7 +25,6 @@ def fetch(bbox):
         nxt = [l["href"] for l in js.get("links", []) if l.get("rel") == "next"]
         url, params = (nxt[0], None) if nxt and js.get("numberReturned") else (None, None)
     return rows
-
 rows = []
 for name, box in BOXES.items():
     got = fetch(box); rows += got
@@ -35,7 +34,6 @@ df = pd.DataFrame(rows, columns=["site_id", "date", "temp"])
 df["temp"] = pd.to_numeric(df.temp, errors="coerce")
 df["date"] = pd.to_datetime(df.date, errors="coerce")
 df = df[df.site_id.isin(sites)].dropna()
-
 msgs = []
 for sid, g in df.groupby("site_id"):
     last = g.date.max()

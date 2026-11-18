@@ -1,14 +1,4 @@
-"""Spark Structured Streaming heat-alert job.
 
-Fish gauges are checked with the 7-day mean (>= 5 of 7 days),
-plant gauges with the 30-day mean (>= 20 of 30 days),
-matching how each species' threshold (P95) was built in the atlas.
-
-Usage:  python stream_alerts.py [YEAR] [RUN_SECONDS]
-        python stream_alerts.py 2024          # writes gs://.../us/stream_2024/
-        python stream_alerts.py 2021          # writes gs://.../us/stream_2021/
-        python stream_alerts.py 2024 300      # short demo run (5 minutes)
-"""
 import sys
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType, LongType
@@ -27,7 +17,7 @@ spark = (SparkSession.builder.appName(f"living-temps-alerts-{YEAR}")
          .getOrCreate())
 spark.sparkContext.setLogLevel("WARN")
 
-# ---- static side: thresholds + whether the limiting species is a fish or a plant ----
+#static side: thresholds + whether the limiting species is a fish or a plant
 grp = (spark.read.parquet(f"{GCS}/atlas").where("match_km = 2")
             .select(F.col("species").alias("most_sensitive_species"), "group").distinct())
 th = (spark.read.parquet(f"{GCS}/gauge_thresholds")
@@ -37,7 +27,7 @@ th = (spark.read.parquet(f"{GCS}/gauge_thresholds")
 print("thresholds:", th.count(), "| by group:",
       {r["group"]: r["count"] for r in th.groupBy("group").count().collect()}, flush=True)
 
-# ---- streaming side: readings from Kafka ----
+#  streaming side: readings from Kafka
 schema = StructType([StructField("site_id", StringType()), StructField("date", StringType()),
                      StructField("t7_mean_c", DoubleType()), StructField("n_days_7", LongType()),
                      StructField("t30_mean_c", DoubleType()), StructField("n_days_30", LongType())])
